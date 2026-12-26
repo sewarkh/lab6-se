@@ -1,0 +1,94 @@
+# AI381 Lab 6 official cloud path: Qwen3-0.6B served by vLLM CPU, Azure Container Apps 2 vCPU / 4 GiB, scale-to-zero.
+# Requires GitHub OIDC secrets AZURE_CLIENT_ID, AZURE_TENANT_ID, AZURE_SUBSCRIPTION_ID.
+# The container image is built from llm/Dockerfile.vllm and exposes the OpenAI-compatible API on port 8000.
+name: llm-deploy
+
+on:
+  workflow_dispatch:
+  push:
+    branches: [main]
+    paths: ["llm/Dockerfile.vllm", ".github/workflows/llm-deploy.yml"]
+
+permissions:
+  contents: read
+  packages: write
+  id-token: write
+
+env:
+  RESOURCE_GROUP: ai381-lab6-rg
+  ENVIRONMENT: ai381-lab6-env
+  APP_NAME: ai381-llm
+  LOCATION: westeurope           # CHANGE to a region your Azure for Students subscription allows
+  COST_PER_HOUR: "0.216"         # 2 vCPU and 4 GiB while running; check the Azure pricing page
+
+jobs:
+  deploy:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - name: Free disk space (the LLM image is about 12 GB unpacked)
+        run: |
+          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /opt/hostedtoolcache/CodeQL
+          df -h /
+      - name: Image name from the commit
+        run: echo "IMAGE=ghcr.io/${GITHUB_REPOSITORY,,}-llm:${GITHUB_SHA::7}" >> "$GITHUB_ENV"
+      - name: Build and push vLLM CPU image (includes Qwen3-0.6B weights)
+        run: |
+          echo "${{ secrets.GITHUB_TOKEN }}" | docker login ghcr.io -u "${{ github.actor }}" --password-stdin
+          docker build -f llm/Dockerfile.vllm -t "$IMAGE" llm
+          docker push "$IMAGE"
+      - uses: azure/login@a641126d1b8aa4d1fa005f4f92df94a3a4c4c906 # v3.1.0
+        with:
+          client-id: ${{ secrets.AZURE_CLIENT_ID }}
+          tenant-id: ${{ secrets.AZURE_TENANT_ID }}
+          subscription-id: ${{ secrets.AZURE_SUBSCRIPTION_ID }}
+      - name: Create or update the Container App
+        env:
+          GHCR_USERNAME: ${{ secrets.GHCR_USERNAME }}
+          GHCR_READ_TOKEN: ${{ secrets.GHCR_READ_TOKEN }}
+        run: |
+          az config set extension.use_dynamic_install=yes_without_prompt
+          az provider register --namespace Microsoft.App --wait
+          az provider register --namespace Microsoft.OperationalInsights --wait
+          az group create -n "$RESOURCE_GROUP" -l "$LOCATION" -o none
+          az containerapp env show -n "$ENVIRONMENT" -g "$RESOURCE_GROUP" -o none 2>/dev/null \
+            || az containerapp env create -n "$ENVIRONMENT" -g "$RESOURCE_GROUP" -l "$LOCATION" -o none
+          REGISTRY_ARGS=()
+          if [[ -n "$GHCR_USERNAME" && -n "$GHCR_READ_TOKEN" ]]; then
+            REGISTRY_ARGS=(--registry-server ghcr.io --registry-username "$GHCR_USERNAME" --registry-password "$GHCR_READ_TOKEN")
+          fi
+          if az containerapp show -n "$APP_NAME" -g "$RESOURCE_GROUP" -o none 2>/dev/null; then
+            if [[ -n "$GHCR_USERNAME" && -n "$GHCR_READ_TOKEN" ]]; then
+              az containerapp registry set -n "$APP_NAME" -g "$RESOURCE_GROUP" --server ghcr.io \
+                --username "$GHCR_USERNAME" --password "$GHCR_READ_TOKEN"
+            fi
+            az containerapp update -n "$APP_NAME" -g "$RESOURCE_GROUP" --image "$IMAGE" \
+              --cpu 2.0 --memory 4Gi --min-replicas 0 --max-replicas 1 -o none
+          else
+            az containerapp create -n "$APP_NAME" -g "$RESOURCE_GROUP" --environment "$ENVIRONMENT" --image "$IMAGE" \
+              --target-port 8000 --ingress external --cpu 2.0 --memory 4Gi --min-replicas 0 --max-replicas 1 \
+              "${REGISTRY_ARGS[@]}" -o none
+          fi
+          az containerapp ingress update -n "$APP_NAME" -g "$RESOURCE_GROUP" --type external --target-port 8000 -o none
+          FQDN=$(az containerapp show -n "$APP_NAME" -g "$RESOURCE_GROUP" --query properties.configuration.ingress.fqdn -o tsv)
+          echo "LLM_URL=https://$FQDN/v1" >> "$GITHUB_ENV"
+          echo "LLM_MODEL=Qwen/Qwen3-0.6B" >> "$GITHUB_ENV"
+      - name: Wait for the model server (a cold start can take several minutes)
+        run: curl -fsS --retry 40 --retry-delay 15 --retry-all-errors "$LLM_URL/models"
+      - name: Benchmark the cloud endpoint
+        run: |
+          {
+            echo "### Benchmark: Azure Container Apps, 2 vCPU / 4 GiB"
+            python3 -m llm.benchmark --base-url "$LLM_URL" --model "$LLM_MODEL" --cost-per-hour "$COST_PER_HOUR" --json-out reports/azure_benchmark.json
+            echo
+            echo "Endpoint: \`$LLM_URL\`"
+          } | tee -a "$GITHUB_STEP_SUMMARY"
+          if [ -f reports/azure_benchmark.json ]; then echo "Benchmark JSON generated."; fi
+
+      - name: Upload cloud benchmark evidence
+        if: always()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: lab6-azure-benchmark
+          path: reports/azure_benchmark.json
+          if-no-files-found: ignore
